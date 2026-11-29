@@ -1887,6 +1887,100 @@
     };
   }
 
+  // Detecta múltiples referencias en una misma línea separadas por coma (,) o punto y coma (;)
+  // Soporta citas completas ("Juan 3:16, Rom 8:1; Sal 23:1") y continuaciones ("Juan 3:16, 18; 14:6")
+  function parseBibleRefListLine(line) {
+    if (!/[,;]/.test(line)) return null;
+    const rawParts = line.split(/[,;]+/).map(s => s.trim()).filter(Boolean);
+    if (rawParts.length === 0) return null;
+
+    const refs = [];
+    let lastRef = null;
+
+    for (const part of rawParts) {
+      // 1. Intentar referencia completa (debe ser pura, sin texto suelto detrás)
+      const full = parseBibleRefHeader(part);
+      if (full && !full.body) {
+        refs.push(full);
+        lastRef = full;
+        continue;
+      }
+
+      // 2. Intentar continuación abreviada del libro/capítulo anterior (ej. "18", "18-20", "12:1-2")
+      if (lastRef) {
+        // Caso cap:verso(-verso) del mismo libro (ej. "Romanos 8:1; 12:1-2")
+        const chV = part.match(/^(\d+)[:.](\d+)(?:\s*[-–]\s*(\d+))?(?:\s*\(([A-Za-z0-9]{2,10})\))?$/);
+        if (chV) {
+          const ch = parseInt(chV[1], 10);
+          const vs = parseInt(chV[2], 10);
+          const ve = Math.max(vs, chV[3] ? parseInt(chV[3], 10) : vs);
+          const ver = (chV[4] || lastRef.versionTag || '').trim().toUpperCase();
+          const rangeStr = ve > vs ? `${ch}:${vs}-${ve}` : `${ch}:${vs}`;
+          const nextRef = {
+            book: lastRef.book,
+            chapter: ch,
+            vStart: vs,
+            vEnd: ve,
+            isWholeChapter: false,
+            refDisplay: `${lastRef.book.display} ${rangeStr}`,
+            versionTag: ver,
+            body: ''
+          };
+          refs.push(nextRef);
+          lastRef = nextRef;
+          continue;
+        }
+
+        // Caso solo número(s) (ej. "Juan 3:16, 18, 20-21" o "Proverbios 1, 2")
+        const onlyNum = part.match(/^(\d+)(?:\s*[-–]\s*(\d+))?(?:\s*\(([A-Za-z0-9]{2,10})\))?$/);
+        if (onlyNum) {
+          const n1 = parseInt(onlyNum[1], 10);
+          const n2 = onlyNum[2] ? parseInt(onlyNum[2], 10) : n1;
+          const ver = (onlyNum[3] || lastRef.versionTag || '').trim().toUpperCase();
+
+          if (lastRef.isWholeChapter && !lastRef.book.singleChapter) {
+            const endCh = Math.max(n1, n2);
+            for (let c = n1; c <= endCh; c++) {
+              const nextRef = {
+                book: lastRef.book,
+                chapter: c,
+                vStart: 1,
+                vEnd: 1,
+                isWholeChapter: true,
+                refDisplay: `${lastRef.book.display} ${c}`,
+                versionTag: ver,
+                body: ''
+              };
+              refs.push(nextRef);
+              lastRef = nextRef;
+            }
+          } else {
+            const ve = Math.max(n1, n2);
+            const rangeStr = ve > n1 ? `${lastRef.chapter}:${n1}-${ve}` : `${lastRef.chapter}:${n1}`;
+            const nextRef = {
+              book: lastRef.book,
+              chapter: lastRef.chapter,
+              vStart: n1,
+              vEnd: ve,
+              isWholeChapter: false,
+              refDisplay: `${lastRef.book.display} ${rangeStr}`,
+              versionTag: ver,
+              body: ''
+            };
+            refs.push(nextRef);
+            lastRef = nextRef;
+          }
+          continue;
+        }
+      }
+
+      // Si cualquier segmento no es una referencia pura, cancelar (es cita + texto normal con comas)
+      return null;
+    }
+
+    return refs.length > 0 ? refs : null;
+  }
+
   function getChapterVerseBounds(bibleMap, book, chapter) {
     if (!bibleMap || !book) return null;
     const keys = book.jsonKeys || [book.id];
@@ -2135,8 +2229,18 @@
         continue;
       }
 
-      // 1. Si estamos en MODO TEXTO BÍBLICO, detectar citas (español o inglés, completas o abreviadas)
+      // 1. Si estamos en MODO TEXTO BÍBLICO, detectar citas (individuales o separadas por comas / punto y coma)
       if (workMode === 'bible') {
+        const multiRefs = parseBibleRefListLine(line);
+        if (multiRefs && multiRefs.length > 0) {
+          if (current) { pushFinalizedBlock(result, current); current = null; }
+          pendingHeading = '';
+          multiRefs.forEach(pr => {
+            buildBiblicalBlocksFromRef(pr).forEach(b => result.push(b));
+          });
+          continue;
+        }
+
         const parsedRef = parseBibleRefHeader(line);
         if (parsedRef) {
           if (current) { pushFinalizedBlock(result, current); current = null; }
